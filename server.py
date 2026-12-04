@@ -1,0 +1,55 @@
+import json,time,secrets,threading,os
+from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+from pathlib import Path
+rooms={}; lock=threading.RLock(); root=Path(__file__).parent
+pos='GK LB LWB CB RB RWB CDM CM CAM LM RM LW RW CF ST'.split(); defense=set(pos[:6]); schedule=[1,2,2,2,2,2,1,2,2,2]
+def demo(): return [dict(playerId=f'demo{i}',name=f'Cầu thủ demo {i+1}',season='DEMO' if i%3==0 and pos[i%15] in defense else '26TS',positions=[pos[i%15]],ovr=110+i%18,salary=18+i%14) for i in range(240)]
+def fail(s): raise ValueError(s)
+def slot(r):
+ n=len(r['teams']); a=r['turn']//n; b=r['turn']%n; return a,(n-1-b if a%2 else b)
+def act(d):
+ op=d.get('op'); name=str(d.get('name','Người chơi'))[:40]
+ if op=='create':
+  cap=int(d['cap']); secs=int(d['secs']); count=int(d['count']); assert 1<=cap<=9999 and 5<=secs<=3600 and 2<=count<=8
+  pool=d.get('pool') or demo(); assert isinstance(pool,list) and len(pool)<=100000
+  for p in pool:
+   assert isinstance(p['playerId'],str) and p['playerId'] and isinstance(p['name'],str) and isinstance(p['season'],str) and p['positions'] and set(p['positions'])<=set(pos) and type(p['salary']) is int and p['salary']>0 and type(p['ovr']) is int and p['ovr']>0
+  code=secrets.token_hex(3).upper(); rooms[code]=dict(cap=cap,secs=secs,count=count,pool=pool,teams=[],tokens=[],turn=0,within=0,deadline=0,started=False,done=False,source='Dữ liệu nhập, chưa xác minh' if d.get('pool') else 'Dữ liệu giả lập'); d['code']=code; op='join'
+ code=str(d.get('code','')).upper(); r=rooms.get(code) or fail('Không tìm thấy phòng'); token=d.get('token')
+ if op=='join':
+  if r['started'] or len(r['teams'])>=r['count']: fail('Phòng đã đầy hoặc đã bắt đầu')
+  token=secrets.token_urlsafe(24); r['tokens'].append(token); r['teams'].append(dict(name=name,xi=[],bench=[])); return dict(code=code,token=token)
+ if token not in r['tokens']: fail('Phiên không hợp lệ')
+ me=r['tokens'].index(token)
+ if op=='start':
+  if me or r['started'] or len(r['teams'])!=r['count']: fail('Chỉ chủ phòng được bắt đầu khi đủ người')
+  r['started']=True;r['deadline']=time.time()+r['secs']
+ if op=='resume':
+  if me or not r['started'] or r['done']: fail('Chỉ chủ phòng được gia hạn')
+  r['deadline']=time.time()+r['secs']
+ if op=='pick':
+  if not r['started'] or r['done'] or time.time()>=r['deadline']: fail('Chưa bắt đầu hoặc hết giờ')
+  a,b=slot(r)
+  if b!=me: fail('Chưa đến lượt bạn')
+  i=int(d['index']); assert 0<=i<len(r['pool']); p=r['pool'][i]; k='xi' if a<6 else 'bench'; t=r['teams'][me]; arr=t[k]; limit=11 if k=='xi' else 7
+  if p['season']!='26TS' and not defense.intersection(p['positions']): fail('Mùa thẻ không hợp lệ')
+  if any(q['playerId']==p['playerId'] for team in r['teams'] for q in team['xi']+team['bench']): fail('Cầu thủ đã khóa')
+  if k=='xi' and sum(q['salary'] for q in arr)+p['salary']>r['cap']: fail('Quá lương')
+  if len(arr)==limit-1 and not any('GK' in q['positions'] for q in arr+[p]): fail('Cần thủ môn')
+  arr.append(p);r['within']+=1
+  if r['within']==schedule[a]:
+   r['within']=0;r['turn']+=1;r['done']=r['turn']==len(schedule)*len(r['teams']);r['deadline']=time.time()+r['secs']
+ if op not in ('state','start','resume','pick'): fail('Lệnh không hợp lệ')
+ return {**{k:v for k,v in r.items() if k not in ('tokens','pool')},'pool':r['pool'] if d.get('includePool') else None,'me':me,'code':code,'schedule':schedule,'serverTime':time.time()}
+class Handler(BaseHTTPRequestHandler):
+ def do_GET(self):
+  if self.path.split('?')[0]!='/': self.send_error(404);return
+  b=(root/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.end_headers();self.wfile.write(b)
+ def do_POST(self):
+  try:
+   if self.path!='/api': raise ValueError('URL không hợp lệ')
+   n=int(self.headers['Content-Length']);assert 0<n<30000000
+   with lock: result=act(json.loads(self.rfile.read(n)))
+  except Exception as e: result={'error':str(e) or 'Dữ liệu không hợp lệ'}
+  b=json.dumps(result,ensure_ascii=False).encode();self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.end_headers();self.wfile.write(b)
+if __name__=='__main__': ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
